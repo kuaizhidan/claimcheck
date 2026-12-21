@@ -98,3 +98,4 @@ Built during the Winter Championship window with an AI coding assistant
 work, from running a multi-agent team), the failure-mode list and the
 acceptance checks; the assistant drafted code and tests, which were run,
 read and trimmed by hand. Every line is explainable by the entrant.
+ A later hardening round was reviewed by a multi-agent Antigravity Remote (Gemini) swarm and the remaining fixes were applied and committed by Antigravity Remote under human approval; all tests and the line counter were re-run before each commit.

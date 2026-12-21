@@ -85,3 +85,19 @@ class ClaimCheckTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegressionTests(unittest.TestCase):
+    def test_empty_string_body_is_empty_reply(self):
+        events, _ = claimcheck.load([
+            '{"ts": 0, "id": "e1", "type": "claimed", "actor": "bot"}',
+            '{"ts": 60, "id": "e1", "type": "replied", "actor": "bot", "body": ""}',
+        ])
+        findings, _ = claimcheck.audit(events, now=3600, stale_minutes=30)
+        self.assertEqual([f["kind"] for f in findings], ["empty_reply"])
+
+    def test_string_epoch_ms(self):
+        self.assertEqual(claimcheck.parse_ts("1797843600000"), 1797843600.0)
+
+    def test_even_median(self):
+        self.assertEqual(claimcheck.percentile([1.0, 19.0], 50), 10.0)

@@ -10,6 +10,7 @@ CI / cron gate. Run `python3 claimcheck.py sample` for demo input.
 """
 import argparse
 import json
+import math
 import statistics
 import sys
 from collections import defaultdict
@@ -27,13 +28,24 @@ TERMINAL = {"replied", "failed", "expired"}
 
 def parse_ts(value):
     """Accept epoch seconds, epoch milliseconds, or ISO-8601. Return epoch s."""
+    if isinstance(value, bool):
+        raise ValueError("boolean timestamp")
     if isinstance(value, (int, float)):
-        return value / 1000 if value > 1e11 else float(value)
-    text = str(value).strip().replace("Z", "+00:00")
+        result = value / 1000 if value > 1e11 else float(value)
+        if not math.isfinite(result):
+            raise ValueError("non-finite timestamp")
+        return result
+    text = str(value).strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
     try:
-        return float(text)
+        number = float(text)
     except ValueError:
         pass
+    else:
+        if not math.isfinite(number):
+            raise ValueError("non-finite timestamp")
+        return number / 1000 if number > 1e11 else number
     moment = datetime.fromisoformat(text)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
@@ -61,15 +73,18 @@ def load(lines):
             stamp = first(row, "ts", "time", "timestamp", "at", "created_at")
             if kind not in KINDS or task is None or stamp is None:
                 raise ValueError("missing id/type/ts")
-            body = first(row, "body", "text", "reply", "result")
+            body_keys = ("body", "text", "reply", "result")
+            body = first(row, *body_keys)
+            has_body = any(k in row for k in body_keys)
             events.append({
                 "id": str(task), "kind": kind, "ts": parse_ts(stamp),
                 "actor": str(first(row, "actor", "agent", "from", "worker") or "?"),
                 "key": first(row, "key", "idempotency_key", "dedupe_key"),
-                "body_len": len(str(body).strip()) if body is not None else None,
+                "body_len": (len(str(body).strip()) if body is not None
+                             else 0 if has_body else None),
                 "line": number,
             })
-        except (ValueError, TypeError, AttributeError) as error:
+        except (ValueError, TypeError, AttributeError, OverflowError) as error:
             findings.append(finding("malformed_line", f"line {number}", str(error)))
     return events, findings
 
@@ -92,8 +107,10 @@ def percentile(values, pct):
     if not values:
         return None
     ordered = sorted(values)
-    index = min(len(ordered) - 1, round(pct / 100 * (len(ordered) - 1)))
-    return round(ordered[index], 1)
+    if pct == 50:
+        return round(statistics.median(ordered), 1)
+    index = min(len(ordered) - 1, math.ceil(pct / 100 * len(ordered)) - 1)
+    return round(ordered[max(index, 0)], 1)
 
 
 def audit(events, now, stale_minutes):
@@ -107,7 +124,7 @@ def audit(events, now, stale_minutes):
             actors[event["actor"]][event["kind"]] += 1
     keys = defaultdict(set)
     for event in events:
-        if event["kind"] == "dispatched" and event["key"]:
+        if event["kind"] == "dispatched" and event["key"] is not None:
             keys[str(event["key"])].add(event["id"])
     for key, ids in sorted(keys.items()):
         if len(ids) > 1:
@@ -115,18 +132,24 @@ def audit(events, now, stale_minutes):
                 "duplicate_dispatch", ",".join(sorted(ids)),
                 f"idempotency key {key!r} dispatched as {len(ids)} tasks"))
     for task, rows in sorted(by_task.items()):
-        rows.sort(key=lambda e: e["ts"])
+        rank = {"dispatched": 0, "claimed": 1, "expired": 2,
+                "failed": 3, "replied": 4}
+        rows.sort(key=lambda e: (e["ts"], rank[e["kind"]]))
         kinds = [e["kind"] for e in rows]
         first_at = {k: min(e["ts"] for e in rows if e["kind"] == k)
                     for k in set(kinds)}
         last = rows[-1]
         age = (now - last["ts"]) / 60
         if "dispatched" in first_at and "claimed" in first_at:
-            claim_waits.append((first_at["claimed"] - first_at["dispatched"]) / 60)
+            wait = (first_at["claimed"] - first_at["dispatched"]) / 60
+            if wait >= 0:
+                claim_waits.append(wait)
         if "claimed" in first_at and "replied" in first_at:
-            reply_waits.append((first_at["replied"] - first_at["claimed"]) / 60)
+            wait = (first_at["replied"] - first_at["claimed"]) / 60
+            if wait >= 0:
+                reply_waits.append(wait)
         if kinds.count("dispatched") > 1 and not any(
-                e["key"] for e in rows if e["kind"] == "dispatched"):
+                e["key"] is not None for e in rows if e["kind"] == "dispatched"):
             findings.append(finding("duplicate_dispatch", task,
                                     "dispatched more than once, no idempotency key"))
         if kinds.count("replied") > 1:
@@ -143,7 +166,7 @@ def audit(events, now, stale_minutes):
         if "expired" in kinds and "claimed" not in kinds:
             findings.append(finding("expired_unclaimed", task,
                                     "expired without anyone claiming it"))
-        if last["kind"] in TERMINAL:
+        if "replied" in kinds or "failed" in kinds or last["kind"] in TERMINAL:
             finished += 1
         elif last["kind"] == "claimed" and age > stale_minutes:
             actors[last["actor"]]["stale"] += 1
@@ -221,18 +244,31 @@ def main(argv=None):
     if args.input == "sample":
         print("\n".join(json.dumps(row) for row in SAMPLE))
         return 0
-    if args.input == "-":
-        lines = sys.stdin.read().splitlines()
-    else:
-        with open(args.input, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-    text = "\n".join(lines).strip()
-    if text.startswith("["):
-        lines = [json.dumps(row) for row in json.loads(text)]
+    if not math.isfinite(args.stale_minutes) or args.stale_minutes < 0:
+        parser.error("--stale-minutes must be a finite number >= 0")
+    try:
+        if args.input == "-":
+            lines = sys.stdin.read().splitlines()
+        else:
+            with open(args.input, encoding="utf-8-sig") as handle:
+                lines = handle.read().splitlines()
+        text = "\n".join(lines).strip().lstrip("\ufeff")
+        if text.startswith("["):
+            try:
+                rows = json.loads(text)
+            except ValueError:
+                rows = None
+            if isinstance(rows, list):
+                lines = [json.dumps(row) for row in rows]
+        now = (parse_ts(args.now) if args.now
+               else datetime.now(timezone.utc).timestamp())
+    except (OSError, UnicodeDecodeError, ValueError, OverflowError) as error:
+        parser.error(str(error))
     events, findings = load(lines)
-    now = parse_ts(args.now) if args.now else datetime.now(timezone.utc).timestamp()
     found, stats = audit(events, now, args.stale_minutes)
     findings.extend(found)
+    order = {"high": 0, "medium": 1, "low": 2}
+    findings.sort(key=lambda f: (order[f["severity"]], f["kind"], f["id"]))
     if args.json:
         print(json.dumps({"stats": stats, "findings": findings}, indent=2))
     else:

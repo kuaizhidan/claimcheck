@@ -1,7 +1,7 @@
 # ClaimCheck — claimed, never answered
 
 **Discipline: Sprint** (300 lines, standard library only — `sprint_count.py`
-reports **211 / 300**).
+reports **247 / 300**).
 
 Every team running AI agents or background workers has seen it: a task is
 *claimed*, the dashboard looks busy, and then nothing ever comes back. No
@@ -17,7 +17,7 @@ python3 claimcheck.py sample | python3 claimcheck.py - --now 2026-12-21T12:00:00
 ```
 tasks 5  events 11  finished 3  open 2
 claim wait min: median 1.0  p90 1.0
-reply wait min: median 1.0  p90 19.0
+reply wait min: median 10.0  p90 19.0
 actor bot-a: claimed 2  replied 2  stale 0
 actor bot-b: claimed 1  replied 0  stale 1
 [high] [claimed_no_reply] a2: claimed by bot-b, no reply/failure/expiry since  age 174.0m
@@ -75,7 +75,7 @@ cannot parse is itself a finding.
 
 - **Audit the log, not the workers.** No agents, no SDK, no schema migration:
   if your queue can dump JSONL, ClaimCheck works today. That constraint is
-  what makes 211 lines enough.
+  what makes 247 lines enough.
 - **Findings, not a dashboard.** A report you can paste into an incident
   thread and an exit code a cron job can gate on beat another graph.
 - **Tolerant parsing, strict conclusions.** Aliases and mixed timestamp

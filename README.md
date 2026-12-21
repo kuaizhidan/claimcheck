@@ -1,7 +1,7 @@
 # ClaimCheck — claimed, never answered
 
 **Discipline: Sprint** (300 lines, standard library only — `sprint_count.py`
-reports **247 / 300**).
+reports **288 / 300**).
 
 Every team running AI agents or background workers has seen it: a task is
 *claimed*, the dashboard looks busy, and then nothing ever comes back. No
@@ -37,45 +37,53 @@ python3 claimcheck.py events.jsonl --fail-on high              # CI / cron gate
 python3 -m unittest discover -s tests                          # test suite
 ```
 
-Exit code is `1` when findings exist (`--no-fail` to disable), so a cron
-job or CI step fails loudly instead of work dying quietly.
+Exit code is `1` when findings exist (`--no-fail` to disable) and `2` on
+usage or input errors, so a cron job or CI step fails loudly instead of work
+dying quietly.
 
 ## Input
 
-One JSON object per line (a JSON array file also works). Field names are
-forgiving, because every queue logs differently:
+One JSON object per line (a JSON array file also works; UTF-8 BOM is
+stripped). Field names are forgiving, because every queue logs differently:
 
 | Meaning | Accepted fields |
 |---|---|
 | task id | `id`, `task_id`, `request_id`, `rid` |
-| event | `type`, `event`, `status` — `dispatched`/`sent`/`queued`, `claimed`/`started`, `replied`/`answered`/`completed`, `failed`/`error`, `expired`/`timeout` |
+| event | `type`, `event`, `status` — `dispatched`/`sent`/`queued`/`created`, `claimed`/`started`/`picked_up`/`in_progress`, `replied`/`answered`/`completed`/`done`, `failed`/`error`, `expired`/`timeout`/`timed_out` |
 | time | `ts`, `time`, `timestamp`, `at`, `created_at` — ISO-8601, epoch s or ms |
 | actor | `actor`, `agent`, `from`, `worker` |
 | idempotency | `key`, `idempotency_key`, `dedupe_key` |
 | reply body | `body`, `text`, `reply`, `result` |
 
-Malformed lines are reported as findings, never crash the audit — a log you
-cannot parse is itself a finding.
+Malformed lines are reported as `malformed_line` findings, never crash the
+audit — a log you cannot parse is itself a finding.
 
 ## What it catches
 
-- **claimed_no_reply** (high) — claimed, then silence past the threshold.
+- **claimed_no_reply** (high) — claimed, then silence past the threshold
+  (reports every stale claimant if multiple actors claimed the task).
   The classic: a worker took the task and vanished.
 - **duplicate_dispatch** (high) — one idempotency key became two tasks, or a
-  task was dispatched twice with no key at all. Double work, double cost.
+  task was dispatched more than once in the same attempt without an
+  idempotency key (unkeyed retries after failure/expiry are allowed). Double
+  work, double cost.
 - **empty_reply** (high) — a "reply" with no body. Marked done, said nothing.
 - **dispatched_unclaimed / expired_unclaimed** (medium) — nobody ever
   picked it up; in the second case it already expired that way.
 - **multiple_replies, impossible_timeline** (medium) — replied twice, or
-  replied before being claimed: your ledger is lying somewhere.
+  events out of causal order (claimed before dispatched, replied before
+  claimed or dispatched): your ledger is lying somewhere.
+- **malformed_line** (low) — unparseable JSON, missing required fields, or
+  invalid timestamps.
 - Plus per-actor claimed/replied/stale counts and median/p90 claim and
-  reply waits, so "which worker keeps going quiet" is one glance.
+  reply waits (`n/a` when empty), so "which worker keeps going quiet" is one
+  glance.
 
 ## Decisions
 
 - **Audit the log, not the workers.** No agents, no SDK, no schema migration:
   if your queue can dump JSONL, ClaimCheck works today. That constraint is
-  what makes 247 lines enough.
+  what makes 288 lines enough.
 - **Findings, not a dashboard.** A report you can paste into an incident
   thread and an exit code a cron job can gate on beat another graph.
 - **Tolerant parsing, strict conclusions.** Aliases and mixed timestamp

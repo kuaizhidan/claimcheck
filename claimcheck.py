@@ -63,6 +63,7 @@ def load(lines):
     """Parse JSONL tolerantly; malformed lines become findings, not crashes."""
     events, findings = [], []
     for number, line in enumerate(lines, 1):
+        line = line.lstrip("\ufeff")
         if not line.strip():
             continue
         try:
@@ -93,6 +94,7 @@ SEVERITY = {"claimed_no_reply": "high", "duplicate_dispatch": "high",
             "empty_reply": "high", "expired_unclaimed": "medium",
             "dispatched_unclaimed": "medium", "multiple_replies": "medium",
             "impossible_timeline": "medium", "malformed_line": "low"}
+ORDER = {"high": 0, "medium": 1, "low": 2}
 
 
 def finding(kind, task, detail, age_min=None):
@@ -101,6 +103,10 @@ def finding(kind, task, detail, age_min=None):
     if age_min is not None:
         item["age_minutes"] = round(age_min, 1)
     return item
+
+
+def finding_key(item):
+    return (ORDER[item["severity"]], item["kind"], item["id"], item["detail"])
 
 
 def percentile(values, pct):
@@ -148,10 +154,20 @@ def audit(events, now, stale_minutes):
             wait = (first_at["replied"] - first_at["claimed"]) / 60
             if wait >= 0:
                 reply_waits.append(wait)
-        if kinds.count("dispatched") > 1 and not any(
-                e["key"] is not None for e in rows if e["kind"] == "dispatched"):
-            findings.append(finding("duplicate_dispatch", task,
-                                    "dispatched more than once, no idempotency key"))
+        attempts, cur = [], []
+        for event in rows:
+            cur.append(event)
+            if event["kind"] in ("failed", "expired"):
+                attempts.append(cur)
+                cur = []
+        if cur:
+            attempts.append(cur)
+        if any(len(ds) > 1 and any(e["key"] is None for e in ds)
+               for ds in ([e for e in a if e["kind"] == "dispatched"]
+                          for a in attempts)):
+            findings.append(finding(
+                "duplicate_dispatch", task,
+                "dispatched more than once without an idempotency key"))
         if kinds.count("replied") > 1:
             findings.append(finding("multiple_replies", task,
                                     f"{kinds.count('replied')} replies recorded"))
@@ -159,23 +175,39 @@ def audit(events, now, stale_minutes):
             if event["kind"] == "replied" and event["body_len"] == 0:
                 findings.append(finding("empty_reply", task,
                                         f"reply by {event['actor']} has an empty body"))
+        if "claimed" in first_at and "dispatched" in first_at \
+                and first_at["claimed"] < first_at["dispatched"]:
+            findings.append(finding("impossible_timeline", task,
+                                    "claimed before it was dispatched"))
         if "replied" in first_at and "claimed" in first_at \
                 and first_at["replied"] < first_at["claimed"]:
             findings.append(finding("impossible_timeline", task,
                                     "replied before it was claimed"))
+        if "replied" in first_at and "dispatched" in first_at \
+                and "claimed" not in first_at \
+                and first_at["replied"] < first_at["dispatched"]:
+            findings.append(finding("impossible_timeline", task,
+                                    "replied before it was dispatched"))
         if "expired" in kinds and "claimed" not in kinds:
             findings.append(finding("expired_unclaimed", task,
                                     "expired without anyone claiming it"))
-        if "replied" in kinds or "failed" in kinds or last["kind"] in TERMINAL:
+        if "replied" in kinds or last["kind"] in TERMINAL:
             finished += 1
-        elif last["kind"] == "claimed" and age > stale_minutes:
-            actors[last["actor"]]["stale"] += 1
-            findings.append(finding(
-                "claimed_no_reply", task,
-                f"claimed by {last['actor']}, no reply/failure/expiry since", age))
-        elif last["kind"] == "dispatched" and age > stale_minutes:
-            findings.append(finding(
-                "dispatched_unclaimed", task, "nobody has claimed it", age))
+        else:
+            claimants = {e["actor"]: e["ts"] for e in attempts[-1]
+                         if e["kind"] == "claimed"}
+            if claimants:
+                for actor, claimed_at in sorted(claimants.items()):
+                    claim_age = (now - claimed_at) / 60
+                    if claim_age > stale_minutes:
+                        actors[actor]["stale"] += 1
+                        findings.append(finding(
+                            "claimed_no_reply", task,
+                            f"claimed by {actor}, no reply/failure/expiry since",
+                            claim_age))
+            elif last["kind"] == "dispatched" and age > stale_minutes:
+                findings.append(finding(
+                    "dispatched_unclaimed", task, "nobody has claimed it", age))
     stats = {
         "tasks": len(by_task), "events": len(events), "finished": finished,
         "open": len(by_task) - finished,
@@ -185,19 +217,18 @@ def audit(events, now, stale_minutes):
                            "p90": percentile(reply_waits, 90)},
         "actors": {name: dict(row) for name, row in sorted(actors.items())},
     }
-    order = {"high": 0, "medium": 1, "low": 2}
-    findings.sort(key=lambda f: (order[f["severity"]], f["kind"], f["id"]))
+    findings.sort(key=finding_key)
     return findings, stats
 
 
 def render(findings, stats):
+    fmt = lambda v: "n/a" if v is None else v
+    cw, rw = stats["claim_wait_min"], stats["reply_wait_min"]
     lines = [
         f"tasks {stats['tasks']}  events {stats['events']}  "
         f"finished {stats['finished']}  open {stats['open']}",
-        f"claim wait min: median {stats['claim_wait_min']['median']}  "
-        f"p90 {stats['claim_wait_min']['p90']}",
-        f"reply wait min: median {stats['reply_wait_min']['median']}  "
-        f"p90 {stats['reply_wait_min']['p90']}",
+        f"claim wait min: median {fmt(cw['median'])}  p90 {fmt(cw['p90'])}",
+        f"reply wait min: median {fmt(rw['median'])}  p90 {fmt(rw['p90'])}",
     ]
     for name, row in stats["actors"].items():
         lines.append(f"actor {name}: claimed {row['claimed']}  "
@@ -230,51 +261,63 @@ SAMPLE = [
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("input", help="JSONL file, '-' for stdin, or 'sample'")
-    parser.add_argument("--stale-minutes", type=float, default=30,
-                        help="open longer than this counts as silently dead")
-    parser.add_argument("--now", help="override 'now' (ISO-8601 or epoch)")
-    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="exit codes: 0 ok/sample, 1 findings found, 2 usage/input error",
+    )
+    parser.add_argument("input", help="JSONL/JSON-array file, '-' for stdin, or 'sample'")
+    parser.add_argument("--stale-minutes", type=float,
+                        help="open minutes before stale (default: 30)")
+    parser.add_argument("--now", help="ISO-8601 or epoch time (default: UTC now)")
+    parser.add_argument("--json", action="store_true", help="machine-readable JSON output")
     parser.add_argument("--no-fail", action="store_true",
                         help="always exit 0, even with findings")
-    parser.add_argument("--fail-on", choices=("any", "high"), default="any",
-                        help="which severity makes the exit code 1")
+    parser.add_argument("--fail-on", choices=("any", "high"),
+                        help="severity triggering exit code 1 (default: any)")
     args = parser.parse_args(argv)
     if args.input == "sample":
+        if (any(v is not None for v in (args.stale_minutes, args.now, args.fail_on))
+                or args.json or args.no_fail):
+            parser.error("'sample' only prints demo JSONL and accepts no other flags")
         print("\n".join(json.dumps(row) for row in SAMPLE))
         return 0
-    if not math.isfinite(args.stale_minutes) or args.stale_minutes < 0:
+    stale = 30.0 if args.stale_minutes is None else args.stale_minutes
+    fail_on = args.fail_on or "any"
+    if not math.isfinite(stale) or stale < 0:
         parser.error("--stale-minutes must be a finite number >= 0")
     try:
+        now = (parse_ts(args.now) if args.now is not None
+               else datetime.now(timezone.utc).timestamp())
+    except (ValueError, OverflowError) as error:
+        parser.error(f"invalid --now: {error}")
+    try:
         if args.input == "-":
-            lines = sys.stdin.read().splitlines()
+            raw = sys.stdin.read()
         else:
             with open(args.input, encoding="utf-8-sig") as handle:
-                lines = handle.read().splitlines()
-        text = "\n".join(lines).strip().lstrip("\ufeff")
-        if text.startswith("["):
-            try:
-                rows = json.loads(text)
-            except ValueError:
-                rows = None
-            if isinstance(rows, list):
-                lines = [json.dumps(row) for row in rows]
-        now = (parse_ts(args.now) if args.now
-               else datetime.now(timezone.utc).timestamp())
-    except (OSError, UnicodeDecodeError, ValueError, OverflowError) as error:
+                raw = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
         parser.error(str(error))
+    raw = raw.lstrip("\ufeff")
+    lines = raw.splitlines()
+    text = raw.strip()
+    if text.startswith("["):
+        try:
+            rows = json.loads(text)
+        except ValueError:
+            rows = None
+        if isinstance(rows, list):
+            lines = [json.dumps(row) for row in rows]
     events, findings = load(lines)
-    found, stats = audit(events, now, args.stale_minutes)
+    found, stats = audit(events, now, stale)
     findings.extend(found)
-    order = {"high": 0, "medium": 1, "low": 2}
-    findings.sort(key=lambda f: (order[f["severity"]], f["kind"], f["id"]))
+    findings.sort(key=finding_key)
     if args.json:
         print(json.dumps({"stats": stats, "findings": findings}, indent=2))
     else:
         print(render(findings, stats))
     bad = [f for f in findings
-           if args.fail_on == "any" or f["severity"] == "high"]
+           if fail_on == "any" or f["severity"] == "high"]
     return 0 if args.no_fail or not bad else 1
 
 
